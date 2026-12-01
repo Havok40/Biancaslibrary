@@ -3,6 +3,8 @@
 # A free Supabase project is paused after about a week with no database activity. If nobody opens
 # the library for a week (a holiday), this asks it one small question every third day so it never
 # gets that far. The address and key below are the same public ones built into the page itself.
+# Since 1 Dec 2026 it also checks that Hardcover still takes the library's key (the last step), and fails,
+# so GitHub emails, when it doesn't.
 #
 # This file is written by tools/publish.mjs from tools/keepalive.yml. Change it there, not here.
 name: Keep the library's account awake
@@ -47,3 +49,43 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/keepalive.yml/enable"
+
+      # Hardcover (1 Dec 2026). The library's book search and covers use Dylan's Hardcover key. It never expires, but
+      # Hardcover "may reset tokens without notice while in beta", and a refused key fails quietly in the library. This
+      # step fails, so GitHub emails, when Hardcover refuses the key, or still can't be reached 11 minutes later. It
+      # comes last, so the steps above always run. The function asks Hardcover at most once an hour (health.ts).
+      - name: Check Hardcover still takes the library's key
+        env:
+          ACCOUNT_URL: https://jstttfipjctrtthtgygs.supabase.co
+          ACCOUNT_KEY: sb_publishable_-YqMOtt-92ytv0FJoqCsxw_ZigWY6jX
+        run: |
+          if [[ "$ACCOUNT_KEY" == sb_* ]]; then auth=(); else auth=(-H "Authorization: Bearer $ACCOUNT_KEY"); fi
+          ask() {
+            curl --silent --show-error --max-time 60 -X POST "$ACCOUNT_URL/functions/v1/series" \
+              -H "apikey: $ACCOUNT_KEY" "${auth[@]}" -H "Content-Type: application/json" -d '{"mode":"health"}' || true
+          }
+          said=$(ask)
+          echo "Hardcover says: $said"
+          case "$said" in
+            *'"hardcover":"ok"'*) echo "Hardcover takes the library's key."; exit 0 ;;
+            *'"hardcover":"busy"'*) echo "::warning title=Hardcover's daily limit::Today's 5,000 Hardcover look-ups are used up. Not a fault: it starts again at midnight UTC."; exit 0 ;;
+            *'"hardcover":"refused"'*|*'"hardcover":"no-key"'*|*'"hardcover":"unknown"'*) ;;
+            *)
+              echo "No clear answer. Asking again in 11 minutes."
+              sleep 660
+              said=$(ask)
+              echo "Hardcover says: $said"
+              case "$said" in
+                *'"hardcover":"ok"'*) echo "Hardcover takes the library's key (the first try didn't get through)."; exit 0 ;;
+                *'"hardcover":"busy"'*) echo "::warning title=Hardcover's daily limit::Today's 5,000 Hardcover look-ups are used up. Not a fault."; exit 0 ;;
+              esac ;;
+          esac
+          case "$said" in
+            *'"hardcover":"refused"'*|*'"hardcover":"no-key"'*)
+              echo "::error title=Hardcover refused the library's key::Make a new key at hardcover.app → Settings → Hardcover API (expiry Never), then put it in Supabase → Edge Functions → Secrets → HARDCOVER_TOKEN. Until then the library searches and finds covers without Hardcover." ;;
+            *'"hardcover":"unknown"'*)
+              echo "::error title=The Hardcover check isn't set up::Run Library/supabase/hardcover-health.sql in Supabase's SQL editor." ;;
+            *)
+              echo "::error title=Couldn't get an answer about Hardcover::Twice, 11 minutes apart. If the next run fails too, look at Supabase → Edge Functions → series → Logs." ;;
+          esac
+          exit 1
